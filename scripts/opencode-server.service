@@ -6,7 +6,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/Workspace/opencode-wechat
-ExecStart=opencode serve --port 4096 --hostname 127.0.0.1
+ExecStart=%h/.bun/bin/opencode serve --port 4096 --hostname 127.0.0.1
 Restart=on-failure
 RestartSec=5
 RestartSteps=3
