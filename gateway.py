@@ -41,6 +41,7 @@ class Gateway:
         self._poll_task: Optional[asyncio.Task] = None
         self._pending_perm: dict[str, tuple[str, str]] = {}
         self._pending_poll: dict[str, dict] = {}
+        self._sse_task: Optional[asyncio.Task] = None
 
     async def setup(self):
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
@@ -93,6 +94,7 @@ class Gateway:
     async def run(self):
         self._running = True
         self._poll_task = asyncio.create_task(self._poll_loop())
+        self._sse_task = asyncio.create_task(self._sse_listener())
         logger.info("Gateway started, listening for WeChat messages...")
 
         try:
@@ -106,6 +108,8 @@ class Gateway:
         self._running = False
         if self._poll_task:
             self._poll_task.cancel()
+        if self._sse_task:
+            self._sse_task.cancel()
         if self.wx:
             await self.wx.close()
         await self.oc.close()
@@ -215,15 +219,16 @@ class Gateway:
 
             await self.wx.send_typing(from_user, True)
 
-            ok = await self.oc.send_message_async(session_id, text, config.opencode_model)
+            agent = self.sessions.get_mode(from_user)
+            ok = await self.oc.send_message_async(session_id, text, config.opencode_model, agent)
             if not ok:
                 await self._send_to_user(from_user, "❌ 发送请求失败")
                 await self.wx.send_typing(from_user, False)
                 return
 
             logger.info(
-                "→ AI (session: %s) user: %s msg: %.40s",
-                session_id[:8], from_user[:8], text,
+                "→ AI (session: %s, agent: %s) user: %s msg: %.40s",
+                session_id[:8], agent, from_user[:8], text,
             )
 
             poll_info = {
@@ -231,6 +236,14 @@ class Gateway:
                 "done": False,
                 "waiting_for_perm": False,
                 "started_at": __import__("time").time(),
+            }
+            poll_info = {
+                "session_id": session_id,
+                "done": False,
+                "waiting_for_perm": False,
+                "started_at": __import__("time").time(),
+                "events": [],
+                "event_ready": asyncio.Event(),
             }
             self._pending_poll[from_user] = poll_info
             asyncio.create_task(self._poll_session(from_user))
@@ -242,53 +255,160 @@ class Gateway:
             except Exception:
                 pass
 
-    async def _poll_session(self, user_id: str):
-        poll_info = self._pending_poll.get(user_id)
-        if not poll_info:
+    async def _sse_listener(self):
+        while self._running:
+            try:
+                async with self.oc._get_sse_session() as session:
+                    url = f"{self.oc.base_url}/event"
+                    logger.info("SSE listener connecting to /event...")
+                    async with session.get(url) as resp:
+                        logger.info("SSE listener connected (status %d)", resp.status)
+                        while True:
+                            line = await resp.content.readline()
+                            if not line:
+                                break
+                            text = line.decode("utf-8", errors="replace").strip()
+                            if text.startswith("data: "):
+                                try:
+                                    data = json.loads(text[6:])
+                                    await self._dispatch_sse(data)
+                                except json.JSONDecodeError:
+                                    pass
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                if self._running:
+                    logger.warning("SSE reconnect (%.40s)", e)
+                    await asyncio.sleep(3)
+
+    async def _dispatch_sse(self, data: dict):
+        event_type = data.get("type", "")
+        props = data.get("properties", {})
+        if not event_type or event_type == "server.connected":
             return
-        session_id = poll_info["session_id"]
+        sid = props.get("sessionID", "")
+        if not sid:
+            return
+        logger.debug("SSE: %s sid=%s", event_type, sid[:16])
+        for uid, pinfo in list(self._pending_poll.items()):
+            if pinfo["session_id"] == sid and not pinfo.get("done"):
+                pinfo["events"].append({"type": event_type, "props": props})
+                pinfo["event_ready"].set()
+                return
+        logger.debug("SSE unmatched: %s sid=%s", event_type, sid[:16])
+
+    async def _poll_session(self, user_id: str):
+        pinfo = self._pending_poll.get(user_id)
+        if not pinfo:
+            return
+        session_id = pinfo["session_id"]
+        timeout = 900
+        logger.info("Poll started for session %s", session_id[:8])
 
         try:
             while True:
-                await asyncio.sleep(2)
-
-                if poll_info.get("done"):
+                if pinfo.get("done"):
                     return
 
-                session = await self.oc.get_session_status(session_id)
-                if not session:
+                if __import__("time").time() - pinfo["started_at"] > timeout:
+                    logger.warning("Poll timeout for session %s (%ds)", session_id[:8], timeout)
+                    await self._send_to_user(user_id, "⏰ AI 处理超时,请重试")
+                    pinfo["done"] = True
+                    await self.wx.send_typing(user_id, False)
+                    return
+
+                try:
+                    await asyncio.wait_for(pinfo["event_ready"].wait(), timeout=5)
+                    pinfo["event_ready"].clear()
+                except asyncio.TimeoutError:
+                    pass
+
+                if pinfo.get("done"):
+                    return
+
+                while pinfo["events"]:
+                    evt = pinfo["events"].pop(0)
+                    evt_type = evt["type"]
+                    props = evt["props"]
+                    logger.debug("poll handling: %s", evt_type)
+
+                    if evt_type in ("permission.updated", "permission.asked"):
+                        logger.info("perm raw: %s", json.dumps(props, indent=2, ensure_ascii=False)[:600])
+                        perm_id = props.get("id", "")
+                        perm_name = props.get("permission", "unknown")
+                        meta = props.get("metadata", {})
+                        if isinstance(meta, str):
+                            try:
+                                meta = json.loads(meta.replace("'", '"'))
+                            except json.JSONDecodeError:
+                                meta = {}
+                        elif not isinstance(meta, dict):
+                            meta = {}
+                        fp = meta.get("filepath", "")
+                        cmd = meta.get("command", "")
+                        patterns = props.get("patterns", [])
+                        if isinstance(patterns, list) and patterns:
+                            pat_str = patterns[0]
+                        elif isinstance(patterns, str):
+                            pat_str = patterns
+                        else:
+                            pat_str = ""
+                        self._pending_perm[user_id] = (session_id, perm_id)
+                        pinfo["waiting_for_perm"] = True
+                        lines = [f"⚠️ **{perm_name} 权限请求**"]
+                        if cmd:
+                            lines.append(f"命令: `{cmd}`")
+                        if fp:
+                            lines.append(f"文件: `{fp}`")
+                        if pat_str:
+                            lines.append(f"路径: `{pat_str}`")
+                        lines.append("")
+                        lines.append("回复 **y** 允许, **n** 拒绝, **ya** 始终允许")
+                        await self._send_to_user(user_id, "\n".join(lines))
+                        await self.wx.send_typing(user_id, False)
+
+                    elif evt_type == "session.status":
+                        inner = props.get("status", {})
+                        if isinstance(inner, dict) and inner.get("type") == "idle":
+                            logger.info("Session %s idle (%.0fs)", session_id[:8], __import__("time").time() - pinfo["started_at"])
+                            await self._deliver_ai_response(user_id, session_id)
+                            pinfo["done"] = True
+                            await self.wx.send_typing(user_id, False)
+                            return
+
+                    elif evt_type == "session.idle":
+                        logger.info("Session %s completed (%.0fs)", session_id[:8], __import__("time").time() - pinfo["started_at"])
+                        await self._deliver_ai_response(user_id, session_id)
+                        pinfo["done"] = True
+                        await self.wx.send_typing(user_id, False)
+                        return
+
+                    elif evt_type == "session.error":
+                        await self._send_to_user(user_id, "❌ AI 处理出错")
+                        pinfo["done"] = True
+                        await self.wx.send_typing(user_id, False)
+                        return
+
+                if pinfo.get("waiting_for_perm"):
                     continue
 
-                status = session.get("status") or session.get("state", "")
-                perms = session.get("pendingPermissions") or session.get("pending_permissions", [])
-
-                if perms and not poll_info.get("waiting_for_perm"):
-                    perm = perms[0]
-                    self._pending_perm[user_id] = (session_id, perm.get("id", ""))
-                    poll_info["waiting_for_perm"] = True
-                    await self._send_to_user(user_id, self._format_permission_request(perm.get("detail", {})))
-                    await self.wx.send_typing(user_id, False)
-                    logger.info("Permission request sent to WeChat (user: %s)", user_id[:8])
-                    continue
-
-                if status in ("idle", "completed", "done"):
-                    logger.info("Session %s completed (%.0fs)", session_id[:8], __import__("time").time() - poll_info["started_at"])
-                    await self._deliver_ai_response(user_id, session_id)
-                    poll_info["done"] = True
-                    await self.wx.send_typing(user_id, False)
-                    return
-
-                if status in ("error", "failed"):
-                    await self._send_to_user(user_id, "❌ AI 处理出错")
-                    poll_info["done"] = True
-                    await self.wx.send_typing(user_id, False)
-                    return
+                status = await self.oc.get_session_status(session_id)
+                if status:
+                    t = status.get("type", "?")
+                    logger.debug("Session %s fallback type=%s", session_id[:8], t)
+                    if t == "idle":
+                        await self._deliver_ai_response(user_id, session_id)
+                        pinfo["done"] = True
+                        await self.wx.send_typing(user_id, False)
+                        return
+                else:
+                    logger.info("Session %s fallback: not in status", session_id[:8])
 
         except asyncio.CancelledError:
-            poll_info["done"] = True
+            pinfo["done"] = True
         except Exception as e:
             logger.error("Poll error for %s: %s", user_id, e, exc_info=True)
-            poll_info["done"] = True
+            pinfo["done"] = True
             await self.wx.send_typing(user_id, False)
 
     async def _deliver_ai_response(self, user_id: str, session_id: str):
@@ -317,18 +437,18 @@ class Gateway:
         session_id, permission_id = pending
         poll_info = self._pending_poll.get(user_id)
 
-        resp_map = {"y": "allow", "yes": "allow", "n": "deny", "no": "deny", "ya": "allow"}
+        resp_map = {"y": "once", "yes": "once", "n": "reject", "no": "reject", "ya": "always"}
         action = resp_map.get(text.lower().strip())
         if not action:
             await self._send_to_user(user_id, "请回复 y/n/ya")
             self._pending_perm[user_id] = (session_id, permission_id)
             return True
 
-        remember = text.lower().strip() == "ya"
-        ok = await self.oc.respond_permission(session_id, permission_id, action, remember)
+        ok = await self.oc.respond_permission(session_id, permission_id, action, text.lower().strip() == "ya")
 
+        label = {"once": "允许(一次)", "always": "始终允许", "reject": "拒绝"}
         if ok:
-            await self._send_to_user(user_id, f"✅ 已{'允许' if action == 'allow' else '拒绝'}")
+            await self._send_to_user(user_id, f"✅ 已{label.get(action, action)}")
         else:
             await self._send_to_user(user_id, "❌ 发送确认失败")
 
@@ -369,24 +489,6 @@ class Gateway:
             return
         context_token = self.sessions.get_context_token(user_id)
         await self.wx.send_message(user_id, text, context_token)
-        pending = self._pending_perm.pop(user_id, None)
-        if not pending:
-            return
-        session_id, permission_id = pending
-
-        resp_map = {"y": "allow", "yes": "allow", "n": "deny", "no": "deny", "ya": "allow"}
-        action = resp_map.get(response.lower().strip())
-        if not action:
-            await self._send_to_user(user_id, "请回复 y/n/ya")
-            self._pending_perm[user_id] = (session_id, permission_id)
-            return
-
-        remember = response.lower().strip() == "ya"
-        ok = await self.oc.respond_permission(session_id, permission_id, action, remember)
-        if ok:
-            await self._send_to_user(user_id, f"✅ 已{ '允许' if action == 'allow' else '拒绝' }")
-        else:
-            await self._send_to_user(user_id, "❌ 发送确认失败")
 
 
 async def main():

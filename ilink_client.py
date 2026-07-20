@@ -46,6 +46,8 @@ class WeChatSession:
         self.sync_buf: Optional[str] = None
         self.context_tokens: dict[str, str] = {}
         self._client: Optional[aiohttp.ClientSession] = None
+        self._typing_ticket: Optional[str] = None
+        self._typing_ticket_expiry: float = 0
 
     @property
     def _headers(self) -> dict:
@@ -147,14 +149,31 @@ class WeChatSession:
             text = text[split_at:].lstrip("\n")
         return chunks
 
+    async def _ensure_typing_ticket(self):
+        if self._typing_ticket and time.time() < self._typing_ticket_expiry:
+            return
+        try:
+            data = await self._request("getconfig", {"base_info": {"channel_version": CHANNEL_VERSION}})
+            if isinstance(data, dict):
+                ticket = data.get("typing_ticket")
+                if ticket:
+                    self._typing_ticket = ticket
+                    self._typing_ticket_expiry = time.time() + 600
+        except Exception:
+            pass
+
     async def send_typing(self, to_user: str, typing: bool = True):
+        await self._ensure_typing_ticket()
         typ = 1 if typing else 2
         payload = {
             "to_user_id": to_user,
-            "ilink_user_id": self.account_id,
             "status": typ,
             "base_info": {"channel_version": CHANNEL_VERSION},
         }
+        if self._typing_ticket:
+            payload["typing_ticket"] = self._typing_ticket
+        elif typing:
+            return
         await self._request("sendtyping", payload)
 
     async def send_media(self, to_user: str, file_bytes: bytes, media_type: int, file_name: str = "") -> bool:

@@ -50,7 +50,7 @@ class CommandHandler:
             "/sessions": lambda: self._cmd_sessions(),
             "/switch": lambda: self._cmd_switch(user_id, arg),
             "/status": lambda: self._cmd_status(session_id),
-            "/mode": lambda: self._cmd_mode(session_id, arg),
+            "/mode": lambda: self._cmd_mode(user_id, arg),
             "/abort": lambda: self._cmd_abort(session_id),
             "/undo": lambda: self._cmd_undo(session_id),
             "/dir": lambda: self._cmd_dir(user_id, session_id, arg),
@@ -101,14 +101,10 @@ class CommandHandler:
         created = session.get("createdAt", session.get("created_at", "unknown"))
         return f"**会话状态**\nID: `{session_id[:8]}...`\n标题: {title}\n创建时间: {created}"
 
-    async def _cmd_mode(self, session_id: Optional[str], arg: str) -> str:
-        if not session_id:
-            return "当前无活跃会话, 请先发送 /new 创建"
+    async def _cmd_mode(self, user_id: str, arg: str) -> str:
         if arg not in ("plan", "build"):
             return "用法: /mode plan|build"
-        result = await self.oc.switch_mode(session_id, arg)
-        if result.get("error"):
-            return f"❌ 切换模式失败: {result.get('text', '')}"
+        self.sessions.set_mode(user_id, arg)
         return f"✅ 已切换到 **{arg.capitalize()}** 模式"
 
     async def _cmd_abort(self, session_id: Optional[str]) -> str:

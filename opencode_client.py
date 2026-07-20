@@ -25,6 +25,10 @@ class OpenCodeClient:
             h["Authorization"] = f"Basic {creds}"
         return h
 
+    def _get_sse_session(self) -> aiohttp.ClientSession:
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=None, sock_connect=30)
+        return aiohttp.ClientSession(headers=self._headers, timeout=timeout)
+
     async def _request(self, method: str, path: str, **kwargs) -> dict:
         if self._session is None:
             timeout = aiohttp.ClientTimeout(total=0, sock_read=300, sock_connect=30)
@@ -75,22 +79,21 @@ class OpenCodeClient:
         data = await self._request("POST", f"/session/{session_id}/message", json=body)
         return data
 
-    async def send_message_async(self, session_id: str, text: str, model: str = "") -> bool:
+    async def send_message_async(self, session_id: str, text: str, model: str = "", agent: str = "") -> bool:
         body = {
             "parts": [{"type": "text", "text": text}],
         }
         if model:
             body["model"] = {"modelID": model}
+        if agent:
+            body["agent"] = agent
         data = await self._request("POST", f"/session/{session_id}/prompt_async", json=body)
         return not data.get("error", False)
 
     async def get_session_status(self, session_id: str) -> Optional[dict]:
-        data = await self._request("GET", f"/session/{session_id}")
-        if isinstance(data, dict) and "id" in data:
-            return data
-        all_status = await self._request("GET", "/session/status")
-        if isinstance(all_status, dict):
-            return all_status.get(session_id)
+        data = await self._request("GET", "/session/status")
+        if isinstance(data, dict):
+            return data.get(session_id)
         return None
 
     async def get_messages(self, session_id: str, limit: int = 1) -> list[dict]:
@@ -137,7 +140,12 @@ class OpenCodeClient:
         data = await self._request(
             "POST", f"/session/{session_id}/permissions/{permission_id}", json=body
         )
+        if isinstance(data, bool):
+            return data
         return not data.get("error", False)
+
+    def get_session(self) -> Optional[aiohttp.ClientSession]:
+        return self._session
 
     async def close(self):
         if self._session:

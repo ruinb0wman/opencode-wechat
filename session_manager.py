@@ -13,9 +13,11 @@ class SessionManager:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._sessions_path = self.data_dir / "user_sessions.json"
         self._context_tokens_path = self.data_dir / "context_tokens.json"
+        self._user_modes_path = self.data_dir / "user_modes.json"
         self._sync_buf_path = self.data_dir / "sync_buf.json"
         self._user_sessions: dict[str, str] = {}
         self._context_tokens: dict[str, str] = {}
+        self._user_modes: dict[str, str] = {}
         self._sync_buf: Optional[str] = None
         self._load()
 
@@ -33,6 +35,13 @@ class SessionManager:
                     self._context_tokens = json.load(f)
             except (json.JSONDecodeError, OSError) as e:
                 logger.warning("Failed to load context tokens: %s", e)
+
+        if self._user_modes_path.exists():
+            try:
+                with open(self._user_modes_path) as f:
+                    self._user_modes = json.load(f)
+            except (json.JSONDecodeError, OSError) as e:
+                logger.warning("Failed to load user modes: %s", e)
 
         if self._sync_buf_path.exists():
             try:
@@ -82,5 +91,18 @@ class SessionManager:
     def remove_user(self, user_id: str):
         self._user_sessions.pop(user_id, None)
         self._context_tokens.pop(user_id, None)
+        self._user_modes.pop(user_id, None)
         self._save_sessions()
         self._save_context_tokens()
+        self._save_modes()
+
+    def get_mode(self, user_id: str) -> str:
+        return self._user_modes.get(user_id, "plan")
+
+    def set_mode(self, user_id: str, mode: str):
+        self._user_modes[user_id] = mode
+        self._save_modes()
+
+    def _save_modes(self):
+        with open(self._user_modes_path, "w") as f:
+            json.dump(self._user_modes, f, indent=2)
