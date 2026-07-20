@@ -1,0 +1,21 @@
+gateway:
+  data_dir: ~/.opencode-wechat
+  log_level: INFO
+  welcome_message: '你好! 我是 OpenCode AI 助手, 已连接到你的项目目录。
+
+    发送 /help 查看可用命令。'
+opencode:
+  base_url: http://localhost:4096
+  model: ''
+  password: ''
+  project_dir: /home/ruinb0w/Workspace/opencode-wechat
+wechat:
+  account_id: 5966b2f5de1b@im.bot
+  allowed_users:
+  - wxid_your_id_here
+  base_url: https://ilinkai.weixin.qq.com
+  dm_policy: open
+  poll_timeout: 35
+  send_chunk_delay: 1.5
+  send_chunk_retries: 4a
+  token: 5966b2f5de1b@im.bot:060000875e7ea1fdd44b03b21dd82d02b72823

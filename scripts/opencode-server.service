@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenCode AI Server
+Documentation=https://opencode.ai/docs/server/
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Workspace/opencode-wechat
+ExecStart=opencode serve --port 4096 --hostname 127.0.0.1
+Restart=on-failure
+RestartSec=5
+RestartSteps=3
+RestartMaxDelaySec=30
+
+# Security hardening
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

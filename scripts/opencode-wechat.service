@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenCode WeChat Gateway
+Documentation=https://opencode.ai/docs/server/
+After=network-online.target opencode-server.service
+Requires=opencode-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Workspace/opencode-wechat
+ExecStart=%h/Workspace/opencode-wechat/.venv/bin/python3 %h/Workspace/opencode-wechat/gateway.py
+Restart=on-failure
+RestartSec=10
+RestartSteps=3
+RestartMaxDelaySec=60
+
+# Environment
+Environment=OPENCODE_SERVER_URL=http://localhost:4096
+
+# Security hardening
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
