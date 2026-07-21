@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import sys
 from pathlib import Path
@@ -42,6 +43,7 @@ class Gateway:
         self._pending_perm: dict[str, tuple[str, str]] = {}
         self._pending_poll: dict[str, dict] = {}
         self._sse_task: Optional[asyncio.Task] = None
+        self._oc_process: Optional[asyncio.subprocess.Process] = None
 
     async def setup(self):
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
@@ -51,10 +53,27 @@ class Gateway:
             datefmt="%H:%M:%S",
         )
 
+        project_dir = os.environ.get("OPENCODE_PROJECT_DIR") or config.opencode_project_dir
+
+        try:
+            opencode_bin = shutil.which("opencode") or os.path.expanduser("~/.bun/bin/opencode")
+            self._oc_process = await asyncio.create_subprocess_exec(
+                opencode_bin, "serve", "--port", "4096", "--hostname", "127.0.0.1",
+                cwd=project_dir if project_dir else None,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            logger.info("OpenCode server started (PID %d)", self._oc_process.pid)
+        except (FileNotFoundError, PermissionError) as e:
+            logger.info("Could not start OpenCode server: %s", e)
+
         logger.info("Checking OpenCode server health...")
         healthy = False
         for i in range(30):
-            healthy = await self.oc.health()
+            try:
+                healthy = await self.oc.health()
+            except aiohttp.ClientError:
+                healthy = False
             if healthy:
                 break
             logger.info("Waiting for OpenCode server (attempt %d/30)...", i + 1)
@@ -69,7 +88,9 @@ class Gateway:
             sys.exit(1)
         logger.info("OpenCode server is healthy")
 
-        project_dir = os.environ.get("OPENCODE_PROJECT_DIR") or config.opencode_project_dir
+        self.sessions.clear_sessions()
+        logger.info("Cleared stale session cache (server was restarted)")
+
         await self.oc.set_project(project_dir)
         logger.info("Project directory set to: %s", config.opencode_project_dir)
 
@@ -110,6 +131,14 @@ class Gateway:
             self._poll_task.cancel()
         if self._sse_task:
             self._sse_task.cancel()
+        if self._oc_process and self._oc_process.returncode is None:
+            self._oc_process.terminate()
+            try:
+                await asyncio.wait_for(self._oc_process.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                logger.warning("OpenCode server did not exit, killing...")
+                self._oc_process.kill()
+                await self._oc_process.wait()
         if self.wx:
             await self.wx.close()
         await self.oc.close()

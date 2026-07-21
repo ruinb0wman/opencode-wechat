@@ -1,8 +1,7 @@
 [Unit]
 Description=OpenCode WeChat Gateway
 Documentation=https://opencode.ai/docs/server/
-After=network-online.target opencode-server.service
-Requires=opencode-server.service
+After=network-online.target
 
 [Service]
 Type=simple
@@ -15,6 +14,7 @@ RestartMaxDelaySec=60
 
 # Environment
 Environment=OPENCODE_SERVER_URL=http://localhost:4096
+Environment=PYTHONUNBUFFERED=1
 
 # Security hardening
 NoNewPrivileges=yes

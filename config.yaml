@@ -8,7 +8,7 @@ opencode:
   base_url: http://localhost:4096
   model: ''
   password: ''
-  project_dir: /home/ruinb0w/Workspace/opencode-wechat
+  project_dir: /mnt/d/Documents/Knowledge1/
 wechat:
   account_id: 5966b2f5de1b@im.bot
   allowed_users:

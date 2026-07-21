@@ -17,16 +17,16 @@ else
     echo "[1/4] Virtual environment already exists"
 fi
 
-# Create systemd user directory
-echo "[2/4] Installing systemd user units..."
+# Create systemd user directory and install service
+echo "[2/3] Installing systemd user unit..."
 mkdir -p "$SYSTEMD_USER_DIR"
-cp "$SCRIPT_DIR/opencode-server.service" "$SYSTEMD_USER_DIR/"
 cp "$SCRIPT_DIR/opencode-wechat.service" "$SYSTEMD_USER_DIR/"
 systemctl --user daemon-reload
+systemctl --user enable opencode-wechat.service
 echo "  Done"
 
 # Check if WeChat credentials exist
-echo "[3/4] Checking WeChat credentials..."
+echo "[3/3] Checking WeChat credentials..."
 CONFIG="$SCRIPT_DIR/../config.yaml"
 if grep -q 'account_id: ""' "$CONFIG" 2>/dev/null || ! grep -q 'account_id: ' "$CONFIG" 2>/dev/null; then
     echo "  No WeChat credentials found."
@@ -35,11 +35,6 @@ else
     echo "  WeChat credentials found"
 fi
 
-# Enable services
-echo "[4/4] Enabling services..."
-systemctl --user enable opencode-server.service
-systemctl --user enable opencode-wechat.service
-echo "  Done"
 
 echo ""
 echo "=== Installation complete ==="

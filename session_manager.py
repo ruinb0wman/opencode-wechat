@@ -85,6 +85,10 @@ class SessionManager:
         self._context_tokens.pop(user_id, None)
         self._save_context_tokens()
 
+    def clear_sessions(self):
+        self._user_sessions.clear()
+        self._save_sessions()
+
     def list_sessions(self) -> dict[str, str]:
         return dict(self._user_sessions)
 
