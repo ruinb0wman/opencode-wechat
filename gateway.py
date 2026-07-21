@@ -42,6 +42,7 @@ class Gateway:
         self._poll_task: Optional[asyncio.Task] = None
         self._pending_perm: dict[str, tuple[str, str]] = {}
         self._pending_poll: dict[str, dict] = {}
+        self._pending_poll_tasks: dict[str, asyncio.Task] = {}
         self._sse_task: Optional[asyncio.Task] = None
         self._oc_process: Optional[asyncio.subprocess.Process] = None
 
@@ -232,8 +233,21 @@ class Gateway:
 
             # 检查是否有正在进行的 AI 任务
             if from_user in self._pending_poll and not self._pending_poll[from_user].get("done"):
-                await self._send_to_user(from_user, "⏳ 上一个请求正在处理,请稍候...")
-                return
+                pinfo = self._pending_poll[from_user]
+                if pinfo.get("waiting_for_perm"):
+                    await self._send_to_user(from_user, "⏳ 上一个请求正在处理,请稍候...")
+                    return
+                # 普通处理态：中断上一个请求，保持会话历史中的消息
+                task = self._pending_poll_tasks.pop(from_user, None)
+                if task and not task.done():
+                    task.cancel()
+                    await task
+                old_sid = pinfo.get("session_id", "")
+                if old_sid:
+                    await self.oc.abort_session(old_sid)
+                self._pending_poll.pop(from_user, None)
+                self._pending_perm.pop(from_user, None)
+                await self._send_to_user(from_user, "⏹️ 已终止上一个请求")
 
             # 会话管理
             session_id = self.sessions.get_session(from_user)
@@ -275,7 +289,7 @@ class Gateway:
                 "event_ready": asyncio.Event(),
             }
             self._pending_poll[from_user] = poll_info
-            asyncio.create_task(self._poll_session(from_user))
+            self._pending_poll_tasks[from_user] = asyncio.create_task(self._poll_session(from_user))
 
         except Exception as e:
             logger.error("Error processing message: %s", e, exc_info=True)
@@ -327,14 +341,14 @@ class Gateway:
         logger.debug("SSE unmatched: %s sid=%s", event_type, sid[:16])
 
     async def _poll_session(self, user_id: str):
-        pinfo = self._pending_poll.get(user_id)
-        if not pinfo:
-            return
-        session_id = pinfo["session_id"]
-        timeout = 900
-        logger.info("Poll started for session %s", session_id[:8])
-
         try:
+            pinfo = self._pending_poll.get(user_id)
+            if not pinfo:
+                return
+            session_id = pinfo["session_id"]
+            timeout = 900
+            logger.info("Poll started for session %s", session_id[:8])
+
             while True:
                 if pinfo.get("done"):
                     return
@@ -434,11 +448,15 @@ class Gateway:
                     logger.info("Session %s fallback: not in status", session_id[:8])
 
         except asyncio.CancelledError:
-            pinfo["done"] = True
+            if pinfo is not None:
+                pinfo["done"] = True
         except Exception as e:
             logger.error("Poll error for %s: %s", user_id, e, exc_info=True)
-            pinfo["done"] = True
+            if pinfo is not None:
+                pinfo["done"] = True
             await self.wx.send_typing(user_id, False)
+        finally:
+            self._pending_poll_tasks.pop(user_id, None)
 
     async def _deliver_ai_response(self, user_id: str, session_id: str):
         messages = await self.oc.get_messages(session_id)
